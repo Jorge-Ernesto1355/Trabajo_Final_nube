@@ -1,0 +1,84 @@
+{
+  "modelo": "Regresión logística",
+  "accuracy_test": 0.9696,
+  "n_train": 1975,
+  "n_test": 494,
+  "comparacion": {
+    "Regresión logística": {
+      "cv_accuracy": 0.9747,
+      "test_accuracy": 0.9696
+    },
+    "Random Forest": {
+      "cv_accuracy": 0.8663,
+      "test_accuracy": 0.8765
+    },
+    "Gradient Boosting": {
+      "cv_accuracy": 0.8603,
+      "test_accuracy": 0.8745
+    }
+  },
+  "matriz_confusion": {
+    "orden": [
+      "Muy bajo",
+      "Bajo",
+      "Medio",
+      "Alto",
+      "Muy alto"
+    ],
+    "valores": [
+      [
+        128,
+        3,
+        0,
+        0,
+        0
+      ],
+      [
+        1,
+        103,
+        2,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        95,
+        4,
+        0
+      ],
+      [
+        0,
+        0,
+        1,
+        116,
+        0
+      ],
+      [
+        0,
+        0,
+        0,
+        4,
+        37
+      ]
+    ]
+  },
+  "importancias": {
+    "ANALF": 0.304,
+    "SBASC": 0.1158,
+    "OVSDE": 0.1107,
+    "OVSEE": 0.0824,
+    "OVSAE": 0.1933,
+    "OVPT": 0.1725,
+    "VHAC": 0.1692,
+    "PL_5000": 0.1664,
+    "PO2SM": 0.1235
+  },
+  "r2_im_lineal": 1.0,
+  "cortes_im": {
+    "Bajo": 56.542134222336045,
+    "Medio": 54.58902526622755,
+    "Alto": 52.63770069770925,
+    "Muy alto": 48.73120301857515
+  }
+}
