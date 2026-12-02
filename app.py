@@ -15,7 +15,7 @@ ROOT = Path(__file__).parent
 ORDEN = ["Muy bajo", "Bajo", "Medio", "Alto", "Muy alto"]
 COLORES = ["#2a9d8f", "#8ab17d", "#e9c46a", "#f4a261", "#c0392b"]
 ESCALA = alt.Scale(domain=ORDEN, range=COLORES)
-C_REAL, C_SIM, C_EST = "#1f6feb", "#f08c00", "#7c3aed"  # real · simulado · estimado por el modelo
+C_REAL, C_SIM, C_EST = "#2f5d8a", "#c8741a", "#4b5563"  # real · simulado · estimado por el modelo
 
 ETIQUETAS = {
     "ANALF": "Población analfabeta (15+ años)",
@@ -35,7 +35,7 @@ GRUPOS = {
 }
 VIVIENDA = GRUPOS["Vivienda"]
 
-st.set_page_config(page_title="Marginación municipal · México", page_icon="🗺️", layout="wide")
+st.set_page_config(page_title="Marginación municipal · México", page_icon=":material/map:", layout="wide")
 
 
 # ───────────────────────────── carga de datos y modelo ─────────────────────────────
@@ -157,8 +157,8 @@ def groq_generar(key: str, sistema: str, usuario: str) -> tuple[str, str]:
 
 
 # ───────────────────────────── barra lateral ─────────────────────────────
-st.sidebar.header("🎛️ Controles")
-st.sidebar.caption("🟠 Los sliders son **simulados**: empiezan con el dato real del municipio y tú lo cambias para ver qué pasaría.")
+st.sidebar.header("Controles")
+st.sidebar.caption("Los controles son **simulados**: parten del dato real del municipio y tú lo cambias para ver qué pasaría.")
 estados = sorted(df["NOM_ENT"].unique())
 estado = st.sidebar.selectbox("Estado", estados, index=estados.index("Oaxaca"))
 sub = df[df["NOM_ENT"] == estado].sort_values("NOM_MUN")
@@ -184,7 +184,7 @@ def aplicar_factor(feats: list[str], factor: float):
 
 
 c1, c2 = st.sidebar.columns(2)
-c1.button("↺ Restablecer", on_click=aplicar_factor, args=(FEATURES, 1.0), width="stretch")
+c1.button("Restablecer", icon=":material/restart_alt:", on_click=aplicar_factor, args=(FEATURES, 1.0), width="stretch")
 c2.button("−50% todo", on_click=aplicar_factor, args=(FEATURES, 0.5), width="stretch")
 st.sidebar.button(
     "−50% carencias de vivienda", on_click=aplicar_factor, args=(VIVIENDA, 0.5), width="stretch"
@@ -204,7 +204,7 @@ for grupo, feats in GRUPOS.items():
             help=f"Dato REAL del municipio (CONAPO 2020): {base[f]}%. El slider es tu valor simulado.",
         )
 
-with st.sidebar.expander("🔑 API key de Groq"):
+with st.sidebar.expander("API key de Groq", icon=":material/key:"):
     if groq_key() and not st.session_state.get("groq_key_input"):
         st.success("Clave cargada desde st.secrets / variable de entorno.")
     st.text_input("Pega tu clave (solo vive en esta sesión)", type="password", key="groq_key_input")
@@ -217,32 +217,35 @@ cambio = any(abs(sim[f] - base[f]) > 0.06 for f in FEATURES)
 delta_grados = ORDEN.index(g_base) - ORDEN.index(g_sim)  # >0 = mejora
 
 # ───────────────────────────── encabezado ─────────────────────────────
-st.title("🗺️ Marginación municipal en México")
+st.title("Marginación municipal en México")
 st.caption(
     "Fuente: CONAPO, Índices de marginación 2020 (datos.gob.mx · categoría Población). "
     "Los datos del municipio son reales; los escenarios que armas con los controles son simulaciones y las cifras del modelo son estimaciones."
 )
 
 tab_sim, tab_pan, tab_ia, tab_mod = st.tabs(
-    ["🎛️ Simulador", "📊 Panorama nacional", "🤖 Recomendaciones con IA", "🧠 Sobre el modelo"]
+    [":material/tune: Simulador", ":material/bar_chart: Panorama nacional", ":material/lightbulb: Recomendaciones", ":material/info: Sobre el modelo"]
 )
 
 # ───────────────────────────── 1. SIMULADOR ─────────────────────────────
 with tab_sim:
     st.subheader(f"{fila['NOM_MUN']}, {estado}")
 
-    # Leyenda de colores: qué es real, qué es simulado y qué calcula el modelo
-    st.markdown(
-        f"""
-<div style="display:flex;gap:10px;flex-wrap:wrap;margin:0 0 .6rem 0">
-  <span style="background:{C_REAL};color:#fff;padding:4px 12px;border-radius:99px;font-size:.85rem">🔵 DATO REAL · publicado por CONAPO 2020</span>
-  <span style="background:{C_SIM};color:#fff;padding:4px 12px;border-radius:99px;font-size:.85rem">🟠 DATO SIMULADO · lo que tú cambias en los controles</span>
-  <span style="background:{C_EST};color:#fff;padding:4px 12px;border-radius:99px;font-size:.85rem">🟣 ESTIMADO · lo calcula el modelo a partir de los datos</span>
-</div>""",
-        unsafe_allow_html=True,
-    )
+    # Leyenda: qué es real, qué es simulado y qué calcula el modelo
+    def _chip(color, titulo, texto):
+        return (
+            f"<div style='border-left:4px solid {color};padding:2px 0 2px 10px'>"
+            f"<div style='font-weight:600;color:{color};font-size:.85rem;letter-spacing:.03em'>{titulo}</div>"
+            f"<div style='font-size:.85rem;color:#4b5563'>{texto}</div></div>"
+        )
 
-    with st.expander("❓ ¿Qué es el Índice de Marginación (IM) y cómo leerlo?", expanded=not cambio):
+    l1, l2, l3 = st.columns(3)
+    l1.markdown(_chip(C_REAL, "DATO REAL", "Publicado por CONAPO (2020)."), unsafe_allow_html=True)
+    l2.markdown(_chip(C_SIM, "DATO SIMULADO", "Lo que tú cambias en los controles."), unsafe_allow_html=True)
+    l3.markdown(_chip(C_EST, "ESTIMADO", "Lo calcula el modelo a partir de los datos."), unsafe_allow_html=True)
+    st.write("")
+
+    with st.expander(":material/help: ¿Qué es el Índice de Marginación (IM) y cómo leerlo?", expanded=not cambio):
         st.markdown(
             f"""
 - El **IM** es un número que resume en un solo valor qué tan carente está un municipio de educación, vivienda, ingresos y acceso a servicios.
@@ -253,15 +256,15 @@ with tab_sim:
 """
         )
 
-    st.markdown(f"<span style='color:{C_REAL}'><b>🔵 Datos reales del municipio</b></span>", unsafe_allow_html=True)
+    st.markdown(f"<span style='color:{C_REAL};font-weight:600'>Datos reales del municipio</span>", unsafe_allow_html=True)
     r1, r2, r3 = st.columns(3)
     r1.metric("Población (Censo 2020)", f"{int(fila['POB_TOT']):,}", help="Dato real del Censo 2020.")
     r2.metric("Grado de marginación oficial", fila["GM_2020"], help="Dato real publicado por CONAPO.")
     r3.metric("IM oficial (CONAPO)", f"{fila['IM_2020']:.1f}", help="Dato real. Más alto = menos marginación.")
 
     st.markdown(
-        f"<span style='color:{C_EST}'><b>🟣 Estimación del modelo con los valores de tu escenario</b></span>"
-        + (f" <span style='color:{C_SIM}'>(🟠 incluye cambios simulados)</span>" if cambio else " <span style='color:#6b7280'>(sin cambios: coincide con la realidad)</span>"),
+        f"<span style='color:{C_EST};font-weight:600'>Estimación del modelo con los valores de tu escenario</span>"
+        + (f" <span style='color:{C_SIM}'>(incluye cambios simulados)</span>" if cambio else " <span style='color:#6b7280'>(sin cambios: coincide con la realidad)</span>"),
         unsafe_allow_html=True,
     )
     m1, m2, m3 = st.columns(3)
@@ -272,7 +275,7 @@ with tab_sim:
         help="Calculado por el modelo con los valores de los controles. Más alto = MENOS marginación.",
     )
     if cambio and delta_grados != 0:
-        txt = f"{'▲ mejora' if delta_grados > 0 else '▼ empeora'} {abs(delta_grados)} grado(s)"
+        txt = f"{'mejora' if delta_grados > 0 else 'empeora'} {abs(delta_grados)} grado(s)"
         m2.metric("Grado estimado", g_sim, txt, delta_color="normal" if delta_grados > 0 else "inverse",
                   help="Grado que el modelo predice para el escenario.")
     else:
@@ -293,13 +296,13 @@ with tab_sim:
     tot = imp["Ganancia"].sum()
 
     st.markdown("---")
-    st.markdown("## 🏆 ¿Qué mejora pesa más?")
+    st.markdown("## ¿Qué mejora pesa más?")
     st.markdown(
         "Imagina que **reducimos a la mitad una sola carencia** (por ejemplo, de 40% a 20% de viviendas sin agua). "
         "La gráfica muestra **cuántos puntos subiría el índice IM** en cada caso. "
         "**Barra más larga = esa mejora rinde más.** "
-        f"<span style='color:{C_EST}'>🟣 Cálculo del modelo</span> sobre "
-        f"<span style='color:{C_SIM}'>🟠 los valores de tu escenario</span>.",
+        f"Es un <span style='color:{C_EST};font-weight:600'>cálculo estimado</span> sobre "
+        f"<span style='color:{C_SIM};font-weight:600'>los valores de tu escenario</span>.",
         unsafe_allow_html=True,
     )
     if top1["Ganancia"] > 0.005:
@@ -317,7 +320,7 @@ with tab_sim:
         .encode(
             y=alt.Y("Variable:N", sort=list(imp["Variable"]), title=None, axis=alt.Axis(labelLimit=420, labelFontSize=13)),
             x=alt.X("Ganancia:Q", title="Puntos de IM que se ganan al reducir esa carencia a la mitad"),
-            color=alt.condition(alt.datum.Variable == top1["Variable"], alt.value(C_EST), alt.value("#c4b5fd")),
+            color=alt.condition(alt.datum.Variable == top1["Variable"], alt.value(C_EST), alt.value("#b8bfc9")),
             tooltip=[
                 alt.Tooltip("Variable:N", title="Carencia"),
                 alt.Tooltip("Ahora:Q", title="% en tu escenario", format=".1f"),
@@ -338,8 +341,8 @@ with tab_sim:
     st.markdown("---")
     st.markdown("### Probabilidad de cada grado de marginación")
     st.caption(
-        "Barras 🔵 = el modelo aplicado a los **datos reales** del municipio. "
-        "Barras 🟠 = el modelo aplicado a **tu escenario simulado** (aparecen al mover los controles). "
+        "Barras azules = el modelo aplicado a los **datos reales** del municipio. "
+        "Barras naranjas = el modelo aplicado a **tu escenario simulado** (aparecen al mover los controles). "
         "Entre más alta la barra, más probable es ese grado."
     )
     izq, der = st.columns([3, 2])
@@ -383,7 +386,7 @@ with tab_sim:
                 st.info(f"El escenario está justo en el borde entre **{g_sim}** y **{ORDEN[idx - 1]}**.")
 
     st.markdown("### Brecha frente al país y frente a los municipios “Muy bajo”")
-    st.caption("🟠 Barra naranja = tu escenario simulado · gris y verde = promedios reales calculados con los datos de CONAPO.")
+    st.caption("Barra naranja = tu escenario simulado. Gris y verde = promedios reales calculados con los datos de CONAPO.")
     prom_nac = df[FEATURES].mean()
     prom_mb = df[df["GM_2020"] == "Muy bajo"][FEATURES].mean()
     comp = pd.concat(
@@ -451,7 +454,7 @@ with tab_pan:
                 y=alt.Y("Estado:N", sort="-x", title=None),
                 x=alt.X("Porcentaje:Q", title="% de municipios"),
                 color=alt.condition(
-                    alt.datum.Estado == estado, alt.value("#1f6feb"), alt.value("#c0392b")
+                    alt.datum.Estado == estado, alt.value(C_SIM), alt.value("#b8bfc9")
                 ),
                 tooltip=["Estado", alt.Tooltip("Porcentaje:Q", format=".0f")],
             )
@@ -504,14 +507,14 @@ with tab_ia:
     )
     key = groq_key()
     if not key:
-        st.warning("Falta la API key de Groq. Pégala en la barra lateral (🔑) o configúrala en `st.secrets`.")
+        st.warning("Falta la API key de Groq. Pégala en la barra lateral (en el panel lateral) o configúrala en `st.secrets`.")
 
     contexto = st.text_area(
         "Contexto adicional (opcional)",
         placeholder="Ej.: municipio indígena, presupuesto limitado, sin caminos pavimentados…",
         height=80,
     )
-    if st.button("✨ Generar recomendaciones", type="primary", disabled=not key):
+    if st.button("Generar recomendaciones", type="primary", icon=":material/auto_awesome:", disabled=not key):
         brechas = {ETIQUETAS[f]: f"{sim[f]:.1f}% (muy bajo: {prom_mb[f]:.1f}%)" for f in FEATURES}
         sens = {r.Variable: round(float(r.Ganancia), 2) for r in imp.itertuples()}
         datos = {
@@ -585,7 +588,7 @@ with tab_mod:
             )
             st.altair_chart(
                 alt.Chart(imp_df)
-                .mark_bar(color="#1f6feb")
+                .mark_bar(color=C_EST)
                 .encode(
                     y=alt.Y("Variable:N", sort="-x", title=None, axis=alt.Axis(labelLimit=260)),
                     x=alt.X("Importancia:Q", title="Caída de accuracy al permutar"),
