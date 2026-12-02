@@ -15,6 +15,7 @@ ROOT = Path(__file__).parent
 ORDEN = ["Muy bajo", "Bajo", "Medio", "Alto", "Muy alto"]
 COLORES = ["#2a9d8f", "#8ab17d", "#e9c46a", "#f4a261", "#c0392b"]
 ESCALA = alt.Scale(domain=ORDEN, range=COLORES)
+C_REAL, C_SIM, C_EST = "#1f6feb", "#f08c00", "#7c3aed"  # real · simulado · estimado por el modelo
 
 ETIQUETAS = {
     "ANALF": "Población analfabeta (15+ años)",
@@ -157,6 +158,7 @@ def groq_generar(key: str, sistema: str, usuario: str) -> tuple[str, str]:
 
 # ───────────────────────────── barra lateral ─────────────────────────────
 st.sidebar.header("🎛️ Controles")
+st.sidebar.caption("🟠 Los sliders son **simulados**: empiezan con el dato real del municipio y tú lo cambias para ver qué pasaría.")
 estados = sorted(df["NOM_ENT"].unique())
 estado = st.sidebar.selectbox("Estado", estados, index=estados.index("Oaxaca"))
 sub = df[df["NOM_ENT"] == estado].sort_values("NOM_MUN")
@@ -199,7 +201,7 @@ for grupo, feats in GRUPOS.items():
             step=0.1,
             format="%.1f",
             key=k(f),
-            help=f"Valor actual del municipio: {base[f]}%",
+            help=f"Dato REAL del municipio (CONAPO 2020): {base[f]}%. El slider es tu valor simulado.",
         )
 
 with st.sidebar.expander("🔑 API key de Groq"):
@@ -218,7 +220,7 @@ delta_grados = ORDEN.index(g_base) - ORDEN.index(g_sim)  # >0 = mejora
 st.title("🗺️ Marginación municipal en México")
 st.caption(
     "Fuente: CONAPO, Índices de marginación 2020 (datos.gob.mx · categoría Población). "
-    "Mueve los controles de la izquierda y mira qué pasaría si el municipio mejorara."
+    "Los datos del municipio son reales; los escenarios que armas con los controles son simulaciones y las cifras del modelo son estimaciones."
 )
 
 tab_sim, tab_pan, tab_ia, tab_mod = st.tabs(
@@ -228,28 +230,123 @@ tab_sim, tab_pan, tab_ia, tab_mod = st.tabs(
 # ───────────────────────────── 1. SIMULADOR ─────────────────────────────
 with tab_sim:
     st.subheader(f"{fila['NOM_MUN']}, {estado}")
-    m1, m2, m3, m4, m5 = st.columns(5)
-    m1.metric("Población (Censo 2020)", f"{int(fila['POB_TOT']):,}")
-    m2.metric("Grado oficial CONAPO", fila["GM_2020"])
-    if cambio and delta_grados != 0:
-        txt = f"{'▲ mejora' if delta_grados > 0 else '▼ empeora'} {abs(delta_grados)} grado(s)"
-        m3.metric("Grado predicho (escenario)", g_sim, txt, delta_color="normal" if delta_grados > 0 else "inverse")
-    else:
-        m3.metric("Grado predicho (escenario)", g_sim)
-    m4.metric("Confianza del modelo", f"{p_sim.max():.0%}")
-    m5.metric(
-        "Índice estimado (IM)",
-        f"{im_sim:.1f}",
-        f"{im_sim - im_base:+.1f} pts" if cambio else None,
-        help="En esta base, un IM más alto significa MENOR marginación.",
+
+    # Leyenda de colores: qué es real, qué es simulado y qué calcula el modelo
+    st.markdown(
+        f"""
+<div style="display:flex;gap:10px;flex-wrap:wrap;margin:0 0 .6rem 0">
+  <span style="background:{C_REAL};color:#fff;padding:4px 12px;border-radius:99px;font-size:.85rem">🔵 DATO REAL · publicado por CONAPO 2020</span>
+  <span style="background:{C_SIM};color:#fff;padding:4px 12px;border-radius:99px;font-size:.85rem">🟠 DATO SIMULADO · lo que tú cambias en los controles</span>
+  <span style="background:{C_EST};color:#fff;padding:4px 12px;border-radius:99px;font-size:.85rem">🟣 ESTIMADO · lo calcula el modelo a partir de los datos</span>
+</div>""",
+        unsafe_allow_html=True,
     )
 
+    with st.expander("❓ ¿Qué es el Índice de Marginación (IM) y cómo leerlo?", expanded=not cambio):
+        st.markdown(
+            f"""
+- El **IM** es un número que resume en un solo valor qué tan carente está un municipio de educación, vivienda, ingresos y acceso a servicios.
+- **Más alto = MENOS marginación** (mejor). Más bajo = más marginación. Por ejemplo, el IM oficial de este municipio es **{fila['IM_2020']:.1f}**.
+- El **grado** (Muy bajo, Bajo, Medio, Alto, Muy alto) se obtiene al comparar el IM contra cortes fijos. Cada vez que el IM cruza un corte, el municipio cambia de grado.
+- **Índice estimado (IM)** = el IM que el modelo calcula con los valores de los controles. Si no mueves nada, sale casi igual al oficial. Si los mueves, te dice *cuánto cambiaría* el IM en ese escenario hipotético.
+- Cada punto de IM se suma o se resta según el peso de cada carencia. Reducir una carencia sube el IM; por eso el ranking de abajo mide “puntos de IM ganados”.
+"""
+        )
+
+    st.markdown(f"<span style='color:{C_REAL}'><b>🔵 Datos reales del municipio</b></span>", unsafe_allow_html=True)
+    r1, r2, r3 = st.columns(3)
+    r1.metric("Población (Censo 2020)", f"{int(fila['POB_TOT']):,}", help="Dato real del Censo 2020.")
+    r2.metric("Grado de marginación oficial", fila["GM_2020"], help="Dato real publicado por CONAPO.")
+    r3.metric("IM oficial (CONAPO)", f"{fila['IM_2020']:.1f}", help="Dato real. Más alto = menos marginación.")
+
+    st.markdown(
+        f"<span style='color:{C_EST}'><b>🟣 Estimación del modelo con los valores de tu escenario</b></span>"
+        + (f" <span style='color:{C_SIM}'>(🟠 incluye cambios simulados)</span>" if cambio else " <span style='color:#6b7280'>(sin cambios: coincide con la realidad)</span>"),
+        unsafe_allow_html=True,
+    )
+    m1, m2, m3 = st.columns(3)
+    m1.metric(
+        "Índice estimado (IM)",
+        f"{im_sim:.1f}",
+        f"{im_sim - im_base:+.1f} pts vs. situación real" if cambio else None,
+        help="Calculado por el modelo con los valores de los controles. Más alto = MENOS marginación.",
+    )
+    if cambio and delta_grados != 0:
+        txt = f"{'▲ mejora' if delta_grados > 0 else '▼ empeora'} {abs(delta_grados)} grado(s)"
+        m2.metric("Grado estimado", g_sim, txt, delta_color="normal" if delta_grados > 0 else "inverse",
+                  help="Grado que el modelo predice para el escenario.")
+    else:
+        m2.metric("Grado estimado", g_sim, help="Grado que el modelo predice para el escenario.")
+    m3.metric("Confianza del modelo", f"{p_sim.max():.0%}", help="Probabilidad que el modelo asigna al grado estimado.")
+
+    # ── PROTAGONISTA: qué mejora pesa más ──
+    coef = dict(zip(FEATURES, im_model.coef_))
+    imp = pd.DataFrame(
+        {
+            "Variable": [ETIQUETAS[f] for f in FEATURES],
+            "Ahora": [sim[f] for f in FEATURES],
+            "Despues": [sim[f] * 0.5 for f in FEATURES],
+            "Ganancia": [-coef[f] * 0.5 * sim[f] for f in FEATURES],
+        }
+    ).sort_values("Ganancia", ascending=False).reset_index(drop=True)
+    top1 = imp.iloc[0]
+    tot = imp["Ganancia"].sum()
+
+    st.markdown("---")
+    st.markdown("## 🏆 ¿Qué mejora pesa más?")
+    st.markdown(
+        "Imagina que **reducimos a la mitad una sola carencia** (por ejemplo, de 40% a 20% de viviendas sin agua). "
+        "La gráfica muestra **cuántos puntos subiría el índice IM** en cada caso. "
+        "**Barra más larga = esa mejora rinde más.** "
+        f"<span style='color:{C_EST}'>🟣 Cálculo del modelo</span> sobre "
+        f"<span style='color:{C_SIM}'>🟠 los valores de tu escenario</span>.",
+        unsafe_allow_html=True,
+    )
+    if top1["Ganancia"] > 0.005:
+        st.success(
+            f"**Mayor palanca: {top1['Variable']}.** Bajarla de **{top1['Ahora']:.1f}%** a **{top1['Despues']:.1f}%** "
+            f"suma **+{top1['Ganancia']:.1f} puntos de IM**, "
+            f"es decir **{top1['Ganancia'] / tot:.0%}** de lo que lograría mejorar todas las carencias a la mitad (+{tot:.1f} pts)."
+        )
+    else:
+        st.info("En este escenario las carencias ya son casi nulas: no hay mejoras relevantes que simular.")
+
+    ch2 = (
+        alt.Chart(imp)
+        .mark_bar(cornerRadiusEnd=4, size=26)
+        .encode(
+            y=alt.Y("Variable:N", sort=list(imp["Variable"]), title=None, axis=alt.Axis(labelLimit=420, labelFontSize=13)),
+            x=alt.X("Ganancia:Q", title="Puntos de IM que se ganan al reducir esa carencia a la mitad"),
+            color=alt.condition(alt.datum.Variable == top1["Variable"], alt.value(C_EST), alt.value("#c4b5fd")),
+            tooltip=[
+                alt.Tooltip("Variable:N", title="Carencia"),
+                alt.Tooltip("Ahora:Q", title="% en tu escenario", format=".1f"),
+                alt.Tooltip("Despues:Q", title="% si se reduce a la mitad", format=".1f"),
+                alt.Tooltip("Ganancia:Q", title="Puntos de IM ganados", format=".2f"),
+            ],
+        )
+    )
+    etiquetas = ch2.mark_text(align="left", dx=5, fontSize=13, fontWeight="bold").encode(
+        text=alt.Text("Ganancia:Q", format="+.2f"), color=alt.value("#374151")
+    )
+    st.altair_chart((ch2 + etiquetas).properties(height=380), width="stretch")
+    st.caption(
+        "Cómo se calcula: cada carencia tiene un “peso” en la fórmula del IM. Ganancia = peso × (la mitad del % actual). "
+        "Las carencias que hoy son altas y pesan mucho en la fórmula son las que más rinden."
+    )
+
+    st.markdown("---")
+    st.markdown("### Probabilidad de cada grado de marginación")
+    st.caption(
+        "Barras 🔵 = el modelo aplicado a los **datos reales** del municipio. "
+        "Barras 🟠 = el modelo aplicado a **tu escenario simulado** (aparecen al mover los controles). "
+        "Entre más alta la barra, más probable es ese grado."
+    )
     izq, der = st.columns([3, 2])
     with izq:
-        st.markdown("##### Probabilidad de cada grado de marginación (`predict_proba`)")
-        filas = [{"Escenario": "Actual", "Grado": g, "Probabilidad": float(v)} for g, v in zip(ORDEN, p_base)]
+        filas = [{"Escenario": "Real (datos CONAPO)", "Grado": g, "Probabilidad": float(v)} for g, v in zip(ORDEN, p_base)]
         if cambio:
-            filas += [{"Escenario": "Simulado", "Grado": g, "Probabilidad": float(v)} for g, v in zip(ORDEN, p_sim)]
+            filas += [{"Escenario": "Simulado (tu escenario)", "Grado": g, "Probabilidad": float(v)} for g, v in zip(ORDEN, p_sim)]
         pdf = pd.DataFrame(filas)
         chart = (
             alt.Chart(pdf)
@@ -260,7 +357,7 @@ with tab_sim:
                 y=alt.Y("Probabilidad:Q", axis=alt.Axis(format="%"), scale=alt.Scale(domain=[0, 1])),
                 color=alt.Color(
                     "Escenario:N",
-                    scale=alt.Scale(domain=["Actual", "Simulado"], range=["#9aa5b1", "#1f6feb"]),
+                    scale=alt.Scale(domain=["Real (datos CONAPO)", "Simulado (tu escenario)"], range=[C_REAL, C_SIM]),
                     legend=alt.Legend(orient="top", title=None),
                 ),
                 tooltip=["Escenario", "Grado", alt.Tooltip("Probabilidad:Q", format=".1%")],
@@ -269,6 +366,7 @@ with tab_sim:
         )
         st.altair_chart(chart, width="stretch")
 
+    with der:
         idx = ORDEN.index(g_sim)
         if idx == 0:
             st.success("El escenario ya está en el grado más favorable (Muy bajo).")
@@ -277,35 +375,15 @@ with tab_sim:
             falta = umbral - im_sim
             if falta > 0:
                 st.info(
-                    f"Para pasar de **{g_sim}** a **{ORDEN[idx - 1]}** el índice debe llegar a **{umbral:.1f}**. "
-                    f"Hoy está en {im_sim:.1f}: faltan **{falta:.1f} puntos**."
+                    f"**¿Qué falta para subir de grado?**\n\nPara pasar de **{g_sim}** a **{ORDEN[idx - 1]}** "
+                    f"el índice debe llegar a **{umbral:.1f}**. Hoy el índice estimado es {im_sim:.1f}: "
+                    f"faltan **{falta:.1f} puntos**."
                 )
             else:
                 st.info(f"El escenario está justo en el borde entre **{g_sim}** y **{ORDEN[idx - 1]}**.")
 
-    with der:
-        st.markdown("##### ¿Qué mejora pesa más?")
-        st.caption("Puntos de IM que se ganan al reducir a la mitad cada carencia (desde el escenario actual).")
-        coef = dict(zip(FEATURES, im_model.coef_))
-        imp = pd.DataFrame(
-            {
-                "Variable": [ETIQUETAS[f] for f in FEATURES],
-                "Ganancia": [-coef[f] * 0.5 * sim[f] for f in FEATURES],
-            }
-        ).sort_values("Ganancia", ascending=False)
-        ch2 = (
-            alt.Chart(imp)
-            .mark_bar(color="#1f6feb")
-            .encode(
-                y=alt.Y("Variable:N", sort="-x", title=None, axis=alt.Axis(labelLimit=260)),
-                x=alt.X("Ganancia:Q", title="Puntos de IM"),
-                tooltip=["Variable", alt.Tooltip("Ganancia:Q", format=".2f")],
-            )
-            .properties(height=300)
-        )
-        st.altair_chart(ch2, width="stretch")
-
-    st.markdown("##### Brecha frente al país y frente a los municipios de marginación “Muy baja”")
+    st.markdown("### Brecha frente al país y frente a los municipios “Muy bajo”")
+    st.caption("🟠 Barra naranja = tu escenario simulado · gris y verde = promedios reales calculados con los datos de CONAPO.")
     prom_nac = df[FEATURES].mean()
     prom_mb = df[df["GM_2020"] == "Muy bajo"][FEATURES].mean()
     comp = pd.concat(
@@ -326,7 +404,7 @@ with tab_sim:
                 "Serie:N",
                 scale=alt.Scale(
                     domain=["Este municipio (escenario)", "Promedio nacional", "Promedio “Muy bajo”"],
-                    range=["#1f6feb", "#9aa5b1", "#2a9d8f"],
+                    range=[C_SIM, "#9aa5b1", "#2a9d8f"],
                 ),
                 legend=alt.Legend(orient="top", title=None),
             ),
