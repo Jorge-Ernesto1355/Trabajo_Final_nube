@@ -216,6 +216,13 @@ im_base, im_sim = indice(base), indice(sim)
 cambio = any(abs(sim[f] - base[f]) > 0.06 for f in FEATURES)
 delta_grados = ORDEN.index(g_base) - ORDEN.index(g_sim)  # >0 = mejora
 
+# Índice de bienestar (0-100): el IMN_2020 de CONAPO (= IM / 63.86) expresado en escala de 100.
+IM_TOPE = float((df["IM_2020"] / df["IMN_2020"]).median())
+df["BIEN"] = df["IMN_2020"] * 100
+bien_real = float(fila["IMN_2020"]) * 100
+bien_sim = im_sim / IM_TOPE * 100
+bien_nac = float(df["BIEN"].mean())
+
 # ───────────────────────────── encabezado ─────────────────────────────
 st.title("Marginación municipal en México")
 st.caption(
@@ -252,22 +259,24 @@ with tab_sim:
 - **Más alto = MENOS marginación** (mejor). Más bajo = más marginación. Por ejemplo, el IM oficial de este municipio es **{fila['IM_2020']:.1f}**.
 - El **grado** (Muy bajo, Bajo, Medio, Alto, Muy alto) se obtiene al comparar el IM contra cortes fijos. Cada vez que el IM cruza un corte, el municipio cambia de grado.
 - **Índice estimado (IM)** = el IM que el modelo calcula con los valores de los controles. Si no mueves nada, sale casi igual al oficial. Si los mueves, te dice *cuánto cambiaría* el IM en ese escenario hipotético.
+- El **índice de bienestar** es el mismo IM pero en escala de 0 a 100 (el IM normalizado de CONAPO × 100), para leerlo como una calificación: **100 = lo mejor posible, 0 = lo peor**. No es un índice oficial aparte: es otra forma de presentar el IM.
 - Cada punto de IM se suma o se resta según el peso de cada carencia. Reducir una carencia sube el IM; por eso el ranking de abajo mide “puntos de IM ganados”.
 """
         )
 
     st.markdown(f"<span style='color:{C_REAL};font-weight:600'>Datos reales del municipio</span>", unsafe_allow_html=True)
-    r1, r2, r3 = st.columns(3)
+    r1, r2, r3, r4 = st.columns(4)
     r1.metric("Población (Censo 2020)", f"{int(fila['POB_TOT']):,}", help="Dato real del Censo 2020.")
     r2.metric("Grado de marginación oficial", fila["GM_2020"], help="Dato real publicado por CONAPO.")
     r3.metric("IM oficial (CONAPO)", f"{fila['IM_2020']:.1f}", help="Dato real. Más alto = menos marginación.")
+    r4.metric("Bienestar real (0 a 100)", f"{bien_real:.1f}", help="IM normalizado de CONAPO × 100. Más alto = mejor.")
 
     st.markdown(
         f"<span style='color:{C_EST};font-weight:600'>Estimación del modelo con los valores de tu escenario</span>"
         + (f" <span style='color:{C_SIM}'>(incluye cambios simulados)</span>" if cambio else " <span style='color:#6b7280'>(sin cambios: coincide con la realidad)</span>"),
         unsafe_allow_html=True,
     )
-    m1, m2, m3 = st.columns(3)
+    m1, m2, m3, m4 = st.columns(4)
     m1.metric(
         "Índice estimado (IM)",
         f"{im_sim:.1f}",
@@ -280,7 +289,77 @@ with tab_sim:
                   help="Grado que el modelo predice para el escenario.")
     else:
         m2.metric("Grado estimado", g_sim, help="Grado que el modelo predice para el escenario.")
-    m3.metric("Confianza del modelo", f"{p_sim.max():.0%}", help="Probabilidad que el modelo asigna al grado estimado.")
+    m3.metric(
+        "Bienestar estimado (0 a 100)",
+        f"{bien_sim:.1f}",
+        f"{bien_sim - bien_real:+.1f} pts vs. situación real" if cambio else None,
+        help="El índice estimado convertido a escala de 100. Más alto = mejor.",
+    )
+    m4.metric("Confianza del modelo", f"{p_sim.max():.0%}", help="Probabilidad que el modelo asigna al grado estimado.")
+
+    # ── ÍNDICE DE BIENESTAR ──
+    st.markdown("---")
+    st.markdown("## Índice de bienestar")
+    st.markdown(
+        "Es una calificación de **0 a 100** que resume qué tan bien vive la población del municipio en educación, "
+        "vivienda, servicios e ingreso. **Más alto = más bienestar.** Se obtiene del IM de CONAPO, "
+        "así que la parte real viene de los datos oficiales y la parte simulada de tu escenario."
+    )
+    pct_real = (df["BIEN"] < bien_real).mean() * 100
+    pct_sim = (df["BIEN"] < bien_sim).mean() * 100
+    lugar_real = int((df["BIEN"] > bien_real).sum()) + 1
+    lugar_sim = int((df["BIEN"] > bien_sim).sum()) + 1
+    coef_b = dict(zip(FEATURES, im_model.coef_))
+    resta = sorted(((ETIQUETAS[f], -coef_b[f] * sim[f] / IM_TOPE * 100) for f in FEATURES), key=lambda t: -t[1])
+    techo = float(im_model.intercept_) / IM_TOPE * 100
+
+    hist_df = df[["BIEN"]].copy()
+    marcas = [{"Marca": "Real (este municipio)", "Valor": bien_real}, {"Marca": "Promedio nacional", "Valor": bien_nac}]
+    if cambio:
+        marcas.append({"Marca": "Simulado (tu escenario)", "Valor": bien_sim})
+    mk = pd.DataFrame(marcas)
+    hb, tb = st.columns([3, 2])
+    with hb:
+        hist = alt.Chart(hist_df).mark_bar(color="#d5dae1").encode(
+            x=alt.X("BIEN:Q", bin=alt.Bin(maxbins=32), title="Índice de bienestar (0 a 100)"),
+            y=alt.Y("count()", title="Número de municipios"),
+        )
+        reglas = alt.Chart(mk).mark_rule(strokeWidth=3).encode(
+            x="Valor:Q",
+            color=alt.Color(
+                "Marca:N",
+                scale=alt.Scale(
+                    domain=["Real (este municipio)", "Promedio nacional", "Simulado (tu escenario)"],
+                    range=[C_REAL, "#6b7280", C_SIM],
+                ),
+                legend=alt.Legend(orient="top", title=None),
+            ),
+            tooltip=["Marca", alt.Tooltip("Valor:Q", format=".1f")],
+        )
+        st.altair_chart((hist + reglas).properties(height=320), width="stretch")
+    with tb:
+        st.markdown("**Cómo leer la gráfica**")
+        st.markdown(
+            "Cada barra gris cuenta cuántos municipios de México tienen ese nivel de bienestar. "
+            "Las líneas de color marcan dónde cae este municipio."
+        )
+        comp_txt = "por debajo" if bien_real < bien_nac else "por encima"
+        st.markdown(
+            f"- Con **{bien_real:.1f}** de 100, está {comp_txt} del promedio nacional (**{bien_nac:.1f}**) y "
+            f"supera al **{pct_real:.0f}%** de los municipios (lugar {lugar_real:,} de {len(df):,})."
+        )
+        st.markdown(
+            f"- **Por qué tiene ese puntaje:** lo que más le resta es *{resta[0][0].lower()}* (−{resta[0][1]:.1f} pts), "
+            f"seguido de *{resta[1][0].lower()}* (−{resta[1][1]:.1f} pts). "
+            f"Sin ninguna carencia llegaría a unos {techo:.0f} puntos."
+        )
+        if cambio:
+            st.markdown(
+                f"- **En tu escenario** sube a **{bien_sim:.1f}** ({bien_sim - bien_real:+.1f}): superaría al "
+                f"**{pct_sim:.0f}%** de los municipios y pasaría al lugar {lugar_sim:,}."
+            )
+        else:
+            st.markdown("- Mueve los controles de la izquierda para ver cómo cambiaría su lugar en esta gráfica.")
 
     # ── PROTAGONISTA: qué mejora pesa más ──
     coef = dict(zip(FEATURES, im_model.coef_))
@@ -368,6 +447,21 @@ with tab_sim:
             .properties(height=300)
         )
         st.altair_chart(chart, width="stretch")
+        gr_real = ORDEN[int(p_base.argmax())]
+        txt_p = (
+            f"**Qué dice esta gráfica:** con los datos reales el modelo ve más probable el grado **{gr_real}** "
+            f"({p_base.max():.0%}). "
+        )
+        if cambio:
+            txt_p += (
+                f"Con tu escenario el grado más probable es **{g_sim}** ({p_sim.max():.0%}). "
+                + ("La barra se mueve hacia grados más favorables porque bajaste carencias." if delta_grados > 0
+                   else "El grado no cambia: las carencias bajaron, pero el índice aún no cruza el siguiente corte."
+                   if delta_grados == 0 else "La barra se mueve hacia grados menos favorables porque subiste carencias.")
+            )
+        else:
+            txt_p += "Casi toda la probabilidad se concentra en un solo grado porque el IM cae claramente dentro de uno de los cortes."
+        st.markdown(txt_p)
 
     with der:
         idx = ORDEN.index(g_sim)
@@ -416,6 +510,16 @@ with tab_sim:
         .properties(height=420)
     )
     st.altair_chart(ch3, width="stretch")
+    dif = {f: sim[f] - prom_mb[f] for f in FEATURES}
+    peor = max(dif, key=dif.get)
+    mejor = min(dif, key=dif.get)
+    st.markdown(
+        f"**Qué dice esta gráfica:** compara cada carencia del municipio con el promedio nacional y con el de los municipios "
+        f"“Muy bajo” (la meta). La mayor distancia está en *{ETIQUETAS[peor].lower()}*: "
+        f"{sim[peor]:.1f}% frente a {prom_mb[peor]:.1f}% de la meta. "
+        + (f"En cambio, en *{ETIQUETAS[mejor].lower()}* está más cerca de la meta ({sim[mejor]:.1f}% vs. {prom_mb[mejor]:.1f}%)."
+           if dif[mejor] < dif[peor] else "")
+    )
 
 # ───────────────────────────── 2. PANORAMA ─────────────────────────────
 with tab_pan:
@@ -443,6 +547,12 @@ with tab_pan:
             .properties(height=320),
             width="stretch",
         )
+        mas = cnt.loc[cnt["Municipios"].idxmax()]
+        st.markdown(
+            f"**Por qué se ve así:** el grado más común es **{mas['Grado']}** ({int(mas['Municipios']):,} municipios, "
+            f"{mas['Municipios'] / len(df):.0%}). Los grados Alto y Muy alto suman {int(alto.sum()):,} municipios, "
+            f"pero ahí vive solo el {df.loc[alto, 'POB_TOT'].sum() / df['POB_TOT'].sum():.0%} de la población del país: son municipios más pequeños (mediana de {df.loc[alto, 'POB_TOT'].median():,.0f} habitantes frente a {df['POB_TOT'].median():,.0f} en todo el país)."
+        )
     with b:
         st.markdown("##### % de municipios con marginación Alta o Muy alta, por estado")
         est = (alto.groupby(df["NOM_ENT"]).mean() * 100).reset_index()
@@ -461,6 +571,37 @@ with tab_pan:
             .properties(height=520),
             width="stretch",
         )
+        e_top = est.loc[est["Porcentaje"].idxmax()]
+        e_sel = est.loc[est["Estado"] == estado, "Porcentaje"].iloc[0]
+        st.markdown(
+            f"**Por qué se ve así:** {e_top['Estado']} encabeza la lista con {e_top['Porcentaje']:.0f}% de sus municipios en "
+            f"grado Alto o Muy alto. **{estado}** (en naranja) tiene {e_sel:.0f}%, lugar "
+            f"{int((est['Porcentaje'] > e_sel).sum()) + 1} de {len(est)}."
+        )
+
+    st.markdown("##### Bienestar promedio por estado (0 a 100)")
+    bs = df.groupby("NOM_ENT")["BIEN"].mean().sort_values(ascending=False).reset_index()
+    bs.columns = ["Estado", "Bienestar"]
+    st.altair_chart(
+        alt.Chart(bs)
+        .mark_bar()
+        .encode(
+            y=alt.Y("Estado:N", sort="-x", title=None),
+            x=alt.X("Bienestar:Q", title="Índice de bienestar promedio", scale=alt.Scale(domain=[0, 100])),
+            color=alt.condition(alt.datum.Estado == estado, alt.value(C_SIM), alt.value("#b8bfc9")),
+            tooltip=["Estado", alt.Tooltip("Bienestar:Q", format=".1f")],
+        )
+        .properties(height=560),
+        width="stretch",
+    )
+    b_sel = float(bs.loc[bs["Estado"] == estado, "Bienestar"].iloc[0])
+    st.markdown(
+        f"**Qué dice esta gráfica:** es el promedio del índice de bienestar de los municipios de cada estado. "
+        f"{bs.iloc[0]['Estado']} tiene el más alto ({bs.iloc[0]['Bienestar']:.1f}) y {bs.iloc[-1]['Estado']} el más bajo "
+        f"({bs.iloc[-1]['Bienestar']:.1f}). **{estado}** marca {b_sel:.1f}, "
+        f"{abs(b_sel - bien_nac):.1f} pts {'por debajo' if b_sel < bien_nac else 'por encima'} del promedio nacional ({bien_nac:.1f}). "
+        "Un promedio bajo indica que muchos de sus municipios acumulan carencias de servicios, educación e ingreso."
+    )
 
     st.markdown("##### Analfabetismo vs. bajos ingresos (cada punto es un municipio)")
     st.altair_chart(
@@ -476,6 +617,13 @@ with tab_pan:
         .properties(height=420)
         .interactive(),
         width="stretch",
+    )
+    r_ap = df["ANALF"].corr(df["PO2SM"])
+    st.markdown(
+        f"**Qué dice esta gráfica:** los municipios con más analfabetismo tienden a tener también más población con ingresos "
+        f"bajos (correlación {r_ap:.2f}; 1 sería una relación perfecta). Los puntos rojos y naranjas, de marginación alta, "
+        "se concentran arriba a la derecha. El tamaño del punto es la población: ponderando por habitantes, el analfabetismo "
+        f"promedio es {(df['POB_TOT'] * df['ANALF']).sum() / df['POB_TOT'].sum():.1f}%, la mitad del {df['ANALF'].mean():.1f}% que sale al promediar municipios."
     )
 
     st.markdown(f"##### Los 10 municipios más poblados con marginación Alta/Muy alta en {estado}")
@@ -582,6 +730,13 @@ with tab_mod:
                 hide_index=True,
                 width="stretch",
             )
+            _c = metricas["comparacion"]
+            _mejor = max(_c, key=lambda n: _c[n]["cv_accuracy"])
+            st.markdown(
+                f"**Qué significa:** se probaron tres modelos y gana **{_mejor}** "
+                f"({_c[_mejor]['cv_accuracy']:.1%} en validación cruzada). Gana el más simple porque el índice oficial "
+                "es una suma ponderada de las 9 variables, justo lo que una regresión logística representa bien."
+            )
             st.markdown("##### Importancia de variables (permutación)")
             imp_df = pd.DataFrame(
                 {"Variable": [ETIQUETAS[f] for f in metricas["importancias"]], "Importancia": list(metricas["importancias"].values())}
@@ -595,6 +750,11 @@ with tab_mod:
                 )
                 .properties(height=300),
                 width="stretch",
+            )
+            _top = max(metricas["importancias"], key=metricas["importancias"].get)
+            st.markdown(
+                f"**Qué significa:** mide cuánto empeora el modelo si se “revuelve” una variable. La más influyente es "
+                f"*{ETIQUETAS[_top].lower()}* ({metricas['importancias'][_top]:.1%} de caída). Es la que más separa un grado de otro."
             )
         with b:
             st.markdown("##### Matriz de confusión (conjunto de prueba)")
@@ -610,6 +770,13 @@ with tab_mod:
                 base_cm.mark_rect().encode(color=alt.Color("Municipios:Q", scale=alt.Scale(scheme="blues"), legend=None))
                 + base_cm.mark_text().encode(text="Municipios:Q"),
                 width="stretch",
+            )
+            _cm = np.array(metricas["matriz_confusion"]["valores"])
+            _ok = int(np.trace(_cm))
+            st.markdown(
+                f"**Cómo leerla:** las filas son el grado real y las columnas el predicho; lo ideal es que todo caiga en la "
+                f"diagonal. Acertó {_ok} de {int(_cm.sum())} municipios de prueba y los pocos errores son entre grados vecinos "
+                "(por ejemplo, Alto confundido con Muy alto)."
             )
 
         st.info(
