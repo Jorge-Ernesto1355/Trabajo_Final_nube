@@ -2,6 +2,9 @@
 import json
 import math
 import os
+import queue
+import threading
+import time
 from pathlib import Path
 
 import altair as alt
@@ -10,6 +13,7 @@ import numpy as np
 import pandas as pd
 import requests
 import streamlit as st
+from streamlit.runtime.scriptrunner import add_script_run_ctx
 
 ROOT = Path(__file__).parent
 ORDEN = ["Muy bajo", "Bajo", "Medio", "Alto", "Muy alto"]
@@ -118,42 +122,158 @@ def modelos_activos(key: str) -> list[str]:
     return ordenados
 
 
-def groq_generar(key: str, sistema: str, usuario: str) -> tuple[str, str]:
-    """Prueba los modelos activos en orden (con reintento) hasta que uno responda."""
+def _leer_stream(r: requests.Response, avisar, cancelar: threading.Event) -> str:
+    """Lee la respuesta de Groq pedazo por pedazo y avisa conforme llega."""
+    partes = []
+    for linea in r.iter_lines():
+        if cancelar.is_set():
+            break
+        if not linea.startswith(b"data:"):
+            continue
+        dato = linea[5:].strip()
+        if dato == b"[DONE]":
+            return "".join(partes)
+        evento = json.loads(dato)
+        if "error" in evento:
+            raise ValueError(str(evento["error"])[:200])
+        if not evento.get("choices"):
+            continue
+        delta = evento["choices"][0].get("delta", {})
+        if delta.get("reasoning"):
+            avisar("razonando", None)
+        if delta.get("content"):
+            partes.append(delta["content"])
+            avisar("texto", delta["content"])
+    raise ValueError("la respuesta se cortó antes de terminar")
+
+
+def _trabajo_groq(key: str, sistema: str, usuario: str, eventos: queue.Queue, cancelar: threading.Event):
+    """Corre en un hilo aparte: prueba los modelos activos en orden (con reintento) hasta que uno responda."""
+
+    def avisar(tipo, valor):
+        eventos.put((tipo, valor))
+
     ultimo_error = "sin modelos disponibles"
-    for mid in modelos_activos(key)[:4]:
-        cuerpo = {
-            "model": mid,
-            "temperature": 0.4,
-            "max_tokens": 1500,
-            "messages": [
-                {"role": "system", "content": sistema},
-                {"role": "user", "content": usuario},
-            ],
-        }
-        if mid.startswith("openai/gpt-oss"):
-            cuerpo["reasoning_effort"] = "low"  # respuestas más rápidas
-        for _ in range(3):  # Groq a veces deja colgada una llamada: timeout corto + reintento
-            try:
-                r = requests.post(
-                    f"{GROQ_URL}/chat/completions",
-                    headers={"Authorization": f"Bearer {key}"},
-                    json=cuerpo,
-                    timeout=12,
-                )
-            except requests.RequestException as e:
-                ultimo_error = f"{mid}: {type(e).__name__}"
-                continue
-            if r.ok:
-                texto = r.json()["choices"][0]["message"].get("content") or ""
+    try:
+        modelos = modelos_activos(key)[:4]
+        avisar("modelos", len(modelos))
+        for mid in modelos:
+            cuerpo = {
+                "model": mid,
+                "temperature": 0.4,
+                "max_tokens": 1500,
+                "stream": True,
+                "messages": [
+                    {"role": "system", "content": sistema},
+                    {"role": "user", "content": usuario},
+                ],
+            }
+            if mid.startswith("openai/gpt-oss"):
+                cuerpo["reasoning_effort"] = "low"  # respuestas más rápidas
+            for intento in range(1, 4):  # Groq a veces deja colgada una llamada: timeout corto + reintento
+                if cancelar.is_set():
+                    return
+                avisar("intento", (mid, intento))
+                try:
+                    with requests.post(
+                        f"{GROQ_URL}/chat/completions",
+                        headers={"Authorization": f"Bearer {key}"},
+                        json=cuerpo,
+                        timeout=12,
+                        stream=True,
+                    ) as r:
+                        if not r.ok:
+                            ultimo_error = f"{mid}: HTTP {r.status_code} {r.text[:200]}"
+                            avisar("fallo", f"`{mid}` respondió HTTP {r.status_code}")
+                            if r.status_code in (400, 401, 403, 404):
+                                break  # no tiene caso reintentar el mismo modelo
+                            continue
+                        texto = _leer_stream(r, avisar, cancelar)
+                except (requests.RequestException, ValueError) as e:
+                    ultimo_error = f"{mid}: {type(e).__name__} {e}"[:250]
+                    avisar("fallo", f"`{mid}` no completó la respuesta (intento {intento})")
+                    continue
                 if texto.strip():
-                    return texto, mid
+                    avisar("fin", (texto, mid))
+                    return
                 ultimo_error = f"{mid}: respuesta vacía"
+                avisar("fallo", f"`{mid}` devolvió una respuesta vacía")
+        avisar("error", ultimo_error)
+    except Exception as e:  # cualquier otro fallo debe llegar a la pantalla, no morir en el hilo
+        avisar("error", str(e))
+
+
+GIROS = "·✢✳✶✻✽✻✶✳✢"
+PALABRAS = {
+    "buscando": ["Conectando con Groq", "Buscando modelos", "Preparando todo"],
+    "esperando": ["Enviando el perfil", "Esperando al modelo", "Calentando motores"],
+    "razonando": ["Pensando", "Analizando indicadores", "Cruzando datos", "Ponderando carencias", "Atando cabos"],
+    "escribiendo": ["Redactando", "Armando el diagnóstico", "Priorizando acciones", "Afinando ideas", "Dando forma al plan"],
+}
+
+
+def groq_generar_en_vivo(key: str, sistema: str, usuario: str) -> tuple[str, str, float]:
+    """Genera con Groq mostrando en pantalla el avance: estado animado, modelo en uso y texto conforme llega."""
+    estado_ui, pasos_ui, texto_ui = st.empty(), st.empty(), st.empty()
+    eventos: queue.Queue = queue.Queue()
+    cancelar = threading.Event()
+    hilo = threading.Thread(target=_trabajo_groq, args=(key, sistema, usuario, eventos, cancelar), daemon=True)
+    add_script_run_ctx(hilo)
+
+    pasos = ["✓ Perfil del municipio y escenario preparados"]
+    fase, modelo_actual, texto = "buscando", None, ""
+    inicio = time.monotonic()
+    hilo.start()
+    try:
+        while True:
+            try:
+                pendientes = [eventos.get(timeout=0.12)]
+            except queue.Empty:
+                pendientes = []
+            while not eventos.empty():
+                pendientes.append(eventos.get())
+
+            for tipo, valor in pendientes:
+                if tipo == "modelos":
+                    pasos.append(f"✓ {valor} modelos disponibles detectados en Groq")
+                elif tipo == "intento":
+                    modelo_actual, intento = valor
+                    fase, texto = "esperando", ""
+                    pasos.append(f"→ Consultando `{modelo_actual}`" + (f" (intento {intento})" if intento > 1 else ""))
+                elif tipo == "razonando" and fase == "esperando":
+                    fase = "razonando"
+                    pasos.append("✓ El modelo recibió los datos y está razonando")
+                elif tipo == "texto":
+                    if fase != "escribiendo":
+                        fase = "escribiendo"
+                        pasos.append(f"✓ Primeras palabras recibidas a los {time.monotonic() - inicio:.1f} s")
+                    texto += valor
+                elif tipo == "fallo":
+                    fase, texto = "esperando", ""
+                    pasos.append(f"✗ {valor}")
+                elif tipo == "fin":
+                    for caja in (estado_ui, pasos_ui, texto_ui):
+                        caja.empty()
+                    return valor[0], valor[1], time.monotonic() - inicio
+                elif tipo == "error":
+                    estado_ui.empty()
+                    texto_ui.empty()
+                    raise RuntimeError(valor)
+
+            t = time.monotonic() - inicio
+            palabra = PALABRAS[fase][int(t / 1.8) % len(PALABRAS[fase])]
+            detalle = f"{t:.0f} s" + (f" · {len(texto.split())} palabras" if texto else "")
+            estado_ui.markdown(
+                f":orange[**{GIROS[int(t * 8) % len(GIROS)]} {palabra}…**] :gray[({detalle})]  \n"
+                + (f":gray[Modelo en uso:] `{modelo_actual}`" if modelo_actual else ":gray[Eligiendo modelo…]")
+            )
+            pasos_ui.caption("  \n".join(pasos))
+            if texto:
+                texto_ui.markdown(texto + " ▌")
             else:
-                ultimo_error = f"{mid}: HTTP {r.status_code} {r.text[:200]}"
-                if r.status_code in (400, 401, 403, 404):
-                    break  # no tiene caso reintentar el mismo modelo
-    raise RuntimeError(ultimo_error)
+                texto_ui.empty()
+    finally:
+        cancelar.set()  # si el usuario mueve algo a media generación, el hilo se detiene
 
 
 # ───────────────────────────── barra lateral ─────────────────────────────
@@ -695,9 +815,8 @@ with tab_ia:
             + (f"\nContexto del usuario: {contexto}\n" if contexto.strip() else "")
         )
         try:
-            with st.spinner("Consultando a Groq…"):
-                texto, usado = groq_generar(key, sistema, usuario)
-            st.session_state["ia_resultado"] = (f"{cve}", texto, usado, tuple(sim.values()))
+            texto, usado, segundos = groq_generar_en_vivo(key, sistema, usuario)
+            st.session_state["ia_resultado"] = (f"{cve}", texto, usado, tuple(sim.values()), segundos)
         except Exception as e:
             st.session_state.pop("ia_resultado", None)
             st.error(f"No se pudo generar la respuesta: {e}")
@@ -707,7 +826,10 @@ with tab_ia:
         if res[3] != tuple(sim.values()):
             st.warning("Moviste los controles después de generar este texto. Vuelve a generar para que refleje el escenario actual.")
         st.markdown(res[1])
-        st.caption(f"Modelo de Groq usado (detectado automáticamente): `{res[2]}`")
+        st.caption(
+            f"✓ Listo en {res[4]:.1f} s · {len(res[1].split())} palabras · "
+            f"Modelo de Groq usado (detectado automáticamente): `{res[2]}`"
+        )
 
 # ───────────────────────────── 4. MODELO ─────────────────────────────
 with tab_mod:
