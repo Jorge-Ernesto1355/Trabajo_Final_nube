@@ -3,8 +3,10 @@ import json
 import math
 import os
 import queue
+import re
 import threading
 import time
+import unicodedata
 from pathlib import Path
 
 import altair as alt
@@ -274,6 +276,65 @@ def groq_generar_en_vivo(key: str, sistema: str, usuario: str) -> tuple[str, str
                 texto_ui.empty()
     finally:
         cancelar.set()  # si el usuario mueve algo a media generación, el hilo se detiene
+
+
+# ───────────────────────────── lugares mencionados en la petición ─────────────────────────────
+ALIAS_ESTADOS = {"edomex": "Estado de México", "edo. de mexico": "Estado de México", "cdmx": "Ciudad de México"}
+# nombres de municipios que también son palabras comunes: solo cuentan con "municipio de …" o junto a su estado
+AMBIGUOS = {
+    "centro", "progreso", "victoria", "union", "la union", "reforma", "libertad", "la libertad", "independencia",
+    "la independencia", "trabajo", "salvador", "el salvador", "paz", "la paz", "valle", "union hidalgo", "mexico",
+}
+
+
+def normalizar(t: str) -> str:
+    """Minúsculas y sin acentos, para comparar nombres."""
+    return "".join(c for c in unicodedata.normalize("NFD", t.lower()) if not unicodedata.combining(c))
+
+
+def detectar_lugares(texto: str, datos: pd.DataFrame, estado_actual: str) -> list[tuple[str, str | int]]:
+    """Devuelve los estados y municipios nombrados en el texto: ("estado", nombre) o ("municipio", CVE_MUN)."""
+    t = normalizar(texto)
+    if not t.strip():
+        return []
+
+    nombres_estado = {normalizar(e): e for e in datos["NOM_ENT"].unique()}
+    nombres_estado.update(ALIAS_ESTADOS)
+    municipios: dict[str, list] = {}
+    for r in datos.itertuples():
+        municipios.setdefault(normalizar(r.NOM_MUN), []).append(r)
+
+    ocupado: list[tuple[int, int]] = []
+    hallados: list[tuple[int, str, str]] = []  # (posición, tipo, nombre normalizado)
+    candidatos = [(n, "estado") for n in nombres_estado] + [(n, "municipio") for n in municipios]
+    for nombre, tipo in sorted(candidatos, key=lambda c: (-len(c[0]), c[1])):  # primero los nombres más largos
+        if nombre not in t:
+            continue
+        for m in re.finditer(rf"(?<!\w){re.escape(nombre)}(?!\w)", t):
+            if any(m.start() < f and m.end() > i for i, f in ocupado):
+                continue
+            explicito = re.search(r"municipio (de |del )?$", t[: m.start()]) is not None
+            if tipo == "municipio" and not explicito and (len(nombre) < 5 or nombre in AMBIGUOS):
+                continue
+            ocupado.append((m.start(), m.end()))
+            hallados.append((m.start(), tipo, nombre))
+
+    estados_citados = {nombres_estado[n] for _, tipo, n in hallados if tipo == "estado"}
+    lugares, estados_cubiertos = [], set()
+    for _, tipo, nombre in sorted(hallados):
+        if tipo != "municipio":
+            continue
+        opciones = municipios[nombre]
+        preferidas = (
+            [r for r in opciones if r.NOM_ENT in estados_citados]
+            or [r for r in opciones if r.NOM_ENT == estado_actual]
+            or opciones
+        )
+        elegido = max(preferidas, key=lambda r: r.POB_TOT)
+        estados_cubiertos.add(elegido.NOM_ENT)  # "Culiacán, Sinaloa" pide el municipio, no además todo el estado
+        lugares.append(("municipio", int(elegido.CVE_MUN)))
+    lugares += [("estado", e) for e in sorted(estados_citados - estados_cubiertos)]
+    return list(dict.fromkeys(lugares))[:4]
 
 
 # ───────────────────────────── barra lateral ─────────────────────────────
@@ -778,53 +839,119 @@ with tab_ia:
         st.warning("Falta la API key de Groq. Pégala en la barra lateral (en el panel lateral) o configúrala en `st.secrets`.")
 
     contexto = st.text_area(
-        "Contexto adicional (opcional)",
-        placeholder="Ej.: municipio indígena, presupuesto limitado, sin caminos pavimentados…",
-        height=80,
+        "¿Qué quieres saber? (tiene prioridad sobre los controles)",
+        placeholder="Ej.: dame un plan para Sinaloa · compara Culiacán con Mazatlán · enfócate en agua potable con poco presupuesto",
+        height=100,
+        help="Si nombras un estado o municipio, se analiza ese. Si no, se usa el municipio de la barra lateral.",
     )
+    lugares = detectar_lugares(contexto, df, estado)
+
+    def nombre_lugar(tipo, ref) -> str:
+        if tipo == "estado":
+            return f"{ref} (estado)"
+        r = df[df["CVE_MUN"] == ref].iloc[0]
+        return f"{r['NOM_MUN']}, {r['NOM_ENT']}"
+
+    objetivo = " · ".join(nombre_lugar(*l) for l in lugares) if lugares else f"{fila['NOM_MUN']}, {estado}"
+    st.info(
+        f"Se analizará: **{objetivo}** "
+        + ("(detectado en tu petición)" if lugares else "(tomado de los controles, porque tu petición no nombra otro lugar)")
+    )
+
+    def sensibilidad(valores: dict) -> dict:
+        return {ETIQUETAS[f]: round(float(-coef[f] * 0.5 * valores[f]), 2) for f in FEATURES}
+
+    def perfil_municipio(r, valores: dict, es_escenario: bool) -> dict:
+        p = proba(valores)
+        return {
+            "municipio": f"{r['NOM_MUN']}, {r['NOM_ENT']}",
+            "poblacion": int(r["POB_TOT"]),
+            "grado_oficial_CONAPO_2020": r["GM_2020"],
+            "IM_oficial_2020": round(float(r["IM_2020"]), 1),
+            "origen_de_los_indicadores": "escenario simulado por el usuario" if es_escenario else "datos reales CONAPO 2020",
+            "grado_predicho_por_el_modelo": ORDEN[int(p.argmax())],
+            "IM_estimado": round(indice(valores), 1),
+            "indicadores_pct": {ETIQUETAS[f]: round(float(valores[f]), 1) for f in FEATURES},
+            "puntos_de_IM_ganados_al_reducir_50pct_cada_carencia": sensibilidad(valores),
+        }
+
+    def perfil_estado(nombre: str) -> dict:
+        e = df[df["NOM_ENT"] == nombre]
+        valores = {f: float(np.average(e[f], weights=e["POB_TOT"])) for f in FEATURES}
+
+        def lista(tabla):
+            return [
+                {"municipio": r.NOM_MUN, "poblacion": int(r.POB_TOT), "grado": r.GM_2020, "IM": round(float(r.IM_2020), 1)}
+                for r in tabla.itertuples()
+            ]
+
+        return {
+            "estado": nombre,
+            "poblacion": int(e["POB_TOT"].sum()),
+            "total_municipios": len(e),
+            "municipios_por_grado": {g: int((e["GM_2020"] == g).sum()) for g in ORDEN},
+            "indicadores_pct_ponderados_por_poblacion": {ETIQUETAS[f]: round(v, 1) for f, v in valores.items()},
+            "municipios_con_mas_marginacion": lista(e.nsmallest(5, "IM_2020")),
+            "municipios_mas_poblados": lista(e.nlargest(5, "POB_TOT")),
+            "puntos_de_IM_ganados_al_reducir_50pct_cada_carencia": sensibilidad(valores),
+        }
+
     if st.button("Generar recomendaciones", type="primary", icon=":material/auto_awesome:", disabled=not key):
-        brechas = {ETIQUETAS[f]: f"{sim[f]:.1f}% (muy bajo: {prom_mb[f]:.1f}%)" for f in FEATURES}
-        sens = {r.Variable: round(float(r.Ganancia), 2) for r in imp.itertuples()}
+        perfiles = []
+        for tipo, ref in lugares:
+            if tipo == "estado":
+                perfiles.append(perfil_estado(ref))
+            elif ref == cve:  # es el mismo de los controles: se respeta el escenario simulado
+                perfiles.append(perfil_municipio(fila, sim, cambio))
+            else:
+                r = df[df["CVE_MUN"] == ref].iloc[0]
+                perfiles.append(perfil_municipio(r, {f: float(r[f]) for f in FEATURES}, False))
+        if not perfiles:
+            perfiles = [perfil_municipio(fila, sim, cambio)]
         datos = {
-            "municipio": f"{fila['NOM_MUN']}, {estado}",
-            "poblacion": int(fila["POB_TOT"]),
-            "grado_oficial_CONAPO_2020": fila["GM_2020"],
-            "grado_predicho_escenario": g_sim,
-            "probabilidades": {g: f"{v:.0%}" for g, v in zip(ORDEN, p_sim)},
-            "indice_estimado_IM": round(im_sim, 1),
             "nota_indice": "IM más alto = menor marginación",
-            "escenario_modificado_por_el_usuario": cambio,
-            "indicadores_escenario_vs_municipios_Muy_bajo": brechas,
-            "puntos_de_IM_ganados_al_reducir_50pct_cada_carencia": sens,
+            "promedio_de_municipios_con_marginacion_Muy_baja_pct": {ETIQUETAS[f]: round(float(prom_mb[f]), 1) for f in FEATURES},
+            "lugares": perfiles,
         }
         sistema = (
             "Eres un asesor experto en política pública y desarrollo social en México. "
             "Respondes en español, con claridad y sin tecnicismos innecesarios. "
-            "Basa tus recomendaciones SOLO en los indicadores que se te dan (educación, vivienda, ingreso, "
-            "dispersión poblacional). No inventes cifras ni programas inexistentes; si mencionas un tipo de "
-            "programa, nómbralo de forma genérica (p. ej. 'programas de agua potable rural')."
+            "La PETICIÓN DEL USUARIO manda: responde exactamente lo que pide, sobre el lugar que pide y en el formato que pida. "
+            "Los datos adjuntos son solo apoyo; nunca cambies de lugar ni de tema por ellos. "
+            "Si los datos no cubren lo que pide, dilo claramente. "
+            "No inventes cifras ni programas inexistentes; si mencionas un tipo de programa, nómbralo de forma "
+            "genérica (p. ej. 'programas de agua potable rural')."
         )
-        usuario = (
-            "Analiza este municipio mexicano y genera, en formato Markdown y en máximo ~400 palabras:\n"
-            "1. **Diagnóstico** (2-3 frases: qué lo mantiene en ese grado de marginación).\n"
+        formato = (
+            "genera, en formato Markdown y en máximo ~400 palabras:\n"
+            "1. **Diagnóstico** (2-3 frases: qué explica su nivel de marginación).\n"
             "2. **Tres acciones prioritarias**, cada una con el indicador que ataca y por qué rinde más "
             "(apóyate en la ganancia de puntos de IM).\n"
             "3. **Impacto social esperado** en la población (personas, servicios, oportunidades).\n"
-            "4. **Riesgos y límites** (qué no captura este análisis: salud, violencia, ingreso real, etc.).\n\n"
-            f"Datos:\n```json\n{json.dumps(datos, ensure_ascii=False, indent=2)}\n```\n"
-            + (f"\nContexto del usuario: {contexto}\n" if contexto.strip() else "")
+            "4. **Riesgos y límites** (qué no captura este análisis: salud, violencia, ingreso real, etc.).\n"
         )
+        if contexto.strip():
+            usuario = (
+                f"PETICIÓN DEL USUARIO (máxima prioridad):\n{contexto.strip()}\n\n"
+                f"Datos de apoyo sobre {objetivo}:\n```json\n{json.dumps(datos, ensure_ascii=False, indent=2)}\n```\n\n"
+                f"Responde la petición. Solo si no pide un formato o una pregunta concreta, {formato}"
+            )
+        else:
+            usuario = f"Analiza {objetivo} y {formato}\nDatos:\n```json\n{json.dumps(datos, ensure_ascii=False, indent=2)}\n```\n"
         try:
             texto, usado, segundos = groq_generar_en_vivo(key, sistema, usuario)
-            st.session_state["ia_resultado"] = (f"{cve}", texto, usado, tuple(sim.values()), segundos)
+            usa_controles = not lugares or ("municipio", cve) in lugares
+            firma = (cve, tuple(sim.values())) if usa_controles else None
+            st.session_state["ia_resultado"] = (objetivo, texto, usado, firma, segundos)
         except Exception as e:
             st.session_state.pop("ia_resultado", None)
             st.error(f"No se pudo generar la respuesta: {e}")
 
     res = st.session_state.get("ia_resultado")
-    if res and res[0] == f"{cve}":
-        if res[3] != tuple(sim.values()):
-            st.warning("Moviste los controles después de generar este texto. Vuelve a generar para que refleje el escenario actual.")
+    if res:
+        if res[3] and res[3] != (cve, tuple(sim.values())):
+            st.warning("Cambiaste los controles después de generar este texto. Vuelve a generar para que refleje el escenario actual.")
+        st.markdown(f"**Análisis de: {res[0]}**")
         st.markdown(res[1])
         st.caption(
             f"✓ Listo en {res[4]:.1f} s · {len(res[1].split())} palabras · "
